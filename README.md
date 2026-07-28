@@ -79,7 +79,7 @@ This project relies on the modules listed in `requirements.txt`. Key components 
 ### Optional / Hardware-Specific Dependencies
 * **OpenRGB**: Required if you want Plaster to dynamically sync your desktop RGB hardware lighting to your wallpaper's color scheme. (Safely skipped if not present).
 
-### Installation
+### Installation from Github Repository
 
 1. Clone the repository and navigate to the project directory:
    ```bash
@@ -99,4 +99,73 @@ This project relies on the modules listed in `requirements.txt`. Key components 
 
 4. Plaster should now appear in your Gnome applications.
   
+### Debian / Ubuntu (`.deb`)
+Download the `.deb` file attached below and install it via your terminal. Using `apt` (instead of `dpkg`) is recommended so it automatically resolves any required dependencies:
 
+```bash
+sudo apt install ./plaster_0.1.0-beta1_all.deb
+
+```
+
+### Arch Linux (`.pkg.tar.zst`)
+
+If you are running Arch, you can build Plaster using the provided PKGBUILD file or install it using your preferred AUR helper:
+
+#### 1. Download the PKGBUILD from the latest Plaster release and ensure to validate its integrity
+
+```bash
+makepkg --verifysource
+
+```
+
+#### 2. Build and install Plaster
+
+```bash
+makepkg -si
+
+```
+
+#### *Optional:* Install via AUR
+
+If you prefer using an AUR helper (such as `yay` or `paru`), you can install Plaster directly with a single command:
+
+```bash
+yay -S plaster
+
+```
+
+---
+
+*Note: For supply chain integrity, you can verify all downloaded assets against the provided `SHA256SUMS` file using `sha256sum --check SHA256SUMS`.*
+
+### Fedora / COPR Installation Guide
+
+Plaster is available via an automated Fedora COPR repository.
+
+#### 1. Enable the COPR Repository
+
+Open your terminal and enable the repository:
+
+```bash
+sudo dnf copr enable sanoguel/Plaster
+
+```
+
+#### 2. Install Prerequisites
+
+Because certain Python helper libraries (`pywal` and `pystray`) are not hosted in official Fedora repositories, ensure they are installed on your system via pip or your preferred package manager prior to running Plaster:
+
+```bash
+pip install pywal pystray
+# Or check your local environment setup instructions
+
+```
+
+#### 3. Install Plaster
+
+Once prerequisites are met, install Plaster seamlessly through DNF:
+
+```bash
+sudo dnf install plaster
+
+```
