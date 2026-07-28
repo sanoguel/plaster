@@ -14,8 +14,6 @@ Requires:       python3
 Requires:       python3-gobject
 Requires:       gtk4
 Requires:       libadwaita
-Requires:       python3-pywal
-Requires:       python3-pystray
 
 %description
 Dynamic wallpaper and ambient theme manager for GNOME.
