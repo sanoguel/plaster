@@ -12,6 +12,7 @@ BuildRequires:  python3-devel
 
 Requires:       python3
 Requires:       python3-gobject
+Requires:       python3-pystray
 Requires:       gtk4
 Requires:       libadwaita
 
