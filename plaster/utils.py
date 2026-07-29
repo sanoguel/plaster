@@ -45,7 +45,7 @@ def _write_cache(data):
 def check_for_updates():
     """Queries GitHub API for the latest release, compares versions,
     writes status to cache, and logs the result."""
-    api_url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+    api_url = f"https://api.github.com/repos/{GITHUB_REPO}/releases"
 
     try:
         req = urllib.request.Request(
@@ -53,9 +53,12 @@ def check_for_updates():
             headers={"User-Agent": "Plaster-Update-Checker"}
         )
         with urllib.request.urlopen(req, timeout=5) as response:
-            data = json.loads(response.read().decode())
-            latest_tag = data.get("tag_name", "").lstrip("v")
-            release_url = data.get("html_url", "")
+            releases = json.loads(response.read().decode())
+            if not releases:
+                return False
+            latest_release = releases[0]
+            latest_tag = latest_release.get("tag_name", "").lstrip("v")
+            release_url = latest_release.get("html_url", "")
 
             if not latest_tag:
                 return False
