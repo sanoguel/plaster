@@ -20,7 +20,7 @@ Requires:       libadwaita
 Dynamic wallpaper and ambient theme manager for GNOME.
 
 %prep
-%autosetup -n plaster-0.1.0-beta1
+%autosetup -n plaster-0.1.0-beta2
 
 %build
 # Nothing to compile; purely interpreted python files and assets.
