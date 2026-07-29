@@ -20,7 +20,7 @@ from plaster.daynight import get_day_night_status
 from plaster.seasons import get_astronomical_season
 from plaster.config import CONFIG_PATH, ASSETS_DIR
 from plaster.resolver import get_wallpaper_directory, resolve_and_update_cache
-from plaster.utils import log_event
+from plaster.utils import log_event, check_for_updates_in_background, _read_cache
 from plaster.log_management import LogManager
 
 CACHE_PATH = os.path.expanduser("~/.cache/plaster/plaster.json")
@@ -29,6 +29,23 @@ LOG_FILE = os.path.join(LOG_DIR, "plaster.log")
 
 class WallpaperApp(Adw.Application):
    
+    def on_startup_window_init(self):
+        # 1. Immediate local check on startup from existing cache
+        # (prevents UI flicker if status was already cached)
+        cached_status = _read_cache()
+        if cached_status.get("update_exceptions"):
+            pass # Handle if needed
+
+        self.update_notification_btn.set_visible(
+            cached_status.get("update_available", False)
+        )
+
+        # 2. Fire background check to query GitHub asynchronously
+        def handle_update_result(update_available):
+            self.update_notification_btn.set_visible(update_available)
+
+        check_for_updates_in_background(on_complete_callback=handle_update_result)
+
     def rotate_wallpaper_callback(self):
         config = self.load_config()
         current_mode = config.get("mode", "auto")
@@ -190,6 +207,13 @@ class WallpaperApp(Adw.Application):
         self.win.present()
         self.monitor_config()
         
+        # Fire the background update check on startup
+        def handle_update_result(update_available):
+            if hasattr(self, 'update_notification_btn') and self.update_notification_btn:
+                self.update_notification_btn.set_visible(update_available)
+
+        check_for_updates_in_background(on_complete_callback=handle_update_result)
+
         # Launch the satellite
         #subprocess.Popen(["python3", "tray_satellite.py"])
         
@@ -329,11 +353,30 @@ class WallpaperApp(Adw.Application):
 
         spacer = Gtk.Box(); spacer.set_vexpand(True); right_box.append(spacer)
         
-        # Bottom button box for settings and logs
+        # Bottom button box for updates, logs, and settings
         bottom_btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        bottom_btn_box.set_halign(Gtk.Align.END)
-        bottom_btn_box.set_margin_bottom(10); bottom_btn_box.set_margin_end(10)
-        
+        bottom_btn_box.set_halign(Gtk.Align.FILL)
+        bottom_btn_box.set_margin_bottom(10)
+        bottom_btn_box.set_margin_start(10)
+        bottom_btn_box.set_margin_end(10)
+
+        # 1. Update Notification Button (Left side of the bottom row)
+        self.update_notification_btn = Gtk.Button(icon_name="software-update-available-symbolic")
+        self.update_notification_btn.set_tooltip_text("A new update for Plaster is available")
+        self.update_notification_btn.connect("clicked", self.on_update_clicked)
+
+        # Check initial cache state to decide visibility
+        cached_status = _read_cache() # Make sure _read_cache is accessible or imported from util
+        self.update_notification_btn.set_visible(cached_status.get("update_available", False))
+
+        bottom_btn_box.append(self.update_notification_btn)
+
+        # Spacer to push logs and gear to the right
+        bottom_spacer = Gtk.Box()
+        bottom_spacer.set_hexpand(True)
+        bottom_btn_box.append(bottom_spacer)
+
+        # 2. Logs and Settings Buttons (Right side)
         logs_button = Gtk.Button(icon_name="text-x-generic-symbolic")
         logs_button.set_tooltip_text("View Logs")
         logs_button.connect("clicked", self.on_show_logs_clicked)
@@ -373,6 +416,16 @@ class WallpaperApp(Adw.Application):
                 log_event(f"Failed to open log file: {e}")
         else:
             log_event("Log file does not exist yet.")
+
+    def on_update_clicked(self, button):
+        cached_status = _read_cache()
+        release_url = cached_status.get("release_url", "https://github.com/sanoguel/plaster/releases")
+        if release_url:
+            try:
+                subprocess.Popen(["xdg-open", release_url])
+                log_event("Opened update release page in browser.")
+            except Exception as e:
+                log_event(f"Failed to open release URL: {e}")
 
 class SettingsWindow(Adw.PreferencesWindow):
     def __init__(self, transient_for):
