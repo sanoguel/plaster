@@ -361,13 +361,14 @@ class WallpaperApp(Adw.Application):
         bottom_btn_box.set_margin_end(10)
 
         # 1. Update Notification Button (Left side of the bottom row)
-        self.update_notification_btn = Gtk.Button(icon_name="software-update-available-symbolic")
+        self.update_notification_btn = Gtk.Button(icon_name="system-software-update-symbolic")
         self.update_notification_btn.set_tooltip_text("A new update for Plaster is available")
         self.update_notification_btn.connect("clicked", self.on_update_clicked)
 
         # Check initial cache state to decide visibility
         cached_status = _read_cache() # Make sure _read_cache is accessible or imported from util
         self.update_notification_btn.set_visible(cached_status.get("update_available", False))
+        self.update_notification_btn.add_css_class("suggested-action")
 
         bottom_btn_box.append(self.update_notification_btn)
 
