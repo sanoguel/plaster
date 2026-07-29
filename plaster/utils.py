@@ -17,7 +17,7 @@ LOG_FILE = os.path.join(LOG_DIR, "plaster.log")
 UPDATE_CACHE_DIR = os.path.expanduser("~/.cache/plaster")
 UPDATE_CACHE_FILE = os.path.join(UPDATE_CACHE_DIR, "update_status.json")
 
-CURRENT_VERSION = "0.1.0-beta1"
+CURRENT_VERSION = "0.1.0-beta2"
 GITHUB_REPO = "sanoguel/plaster"
 
 def log_event(message):
