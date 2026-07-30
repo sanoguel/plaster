@@ -1,11 +1,11 @@
 Name:           plaster
-Version:        0.1.0~beta1
+Version:        0.1.0~beta2
 Release:        1%{?dist}
 Summary:        Dynamic wallpaper and ambient theme manager for GNOME
 
 License:        GPL-3.0-only
 URL:            https://github.com/sanoguel/plaster
-Source0:        %{url}/archive/refs/tags/v0.1.0-beta1.tar.gz
+Source0:        %{url}/archive/refs/tags/v0.1.0-beta2.tar.gz
 
 BuildArch:      noarch
 BuildRequires:  python3-devel
@@ -66,5 +66,5 @@ fi
 %{_datadir}/icons/hicolor/scalable/apps/plaster.*
 
 %changelog
-* Tue Jul 28 2026 Sanoguel <sanoguel@users.noreply.github.com> - 0.1.0~beta1-1
+* Tue Jul 28 2026 Sanoguel <sanoguel@users.noreply.github.com> - 0.1.0~beta2-1
 - Initial beta release package
