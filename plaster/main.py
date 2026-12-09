@@ -1,25 +1,27 @@
+"""
+Main GTK4/libadwaita application: the status window plus the settings dialog.
+Spawns tray_satellite.py as a child process for the actual tray icon and
+talks to it over a localhost socket (see listen_for_tray / send_command).
+"""
 import gi
 import json
 import os
 import sys
-import signal
 import shutil
 import subprocess
 import threading
 import socket
-import logging
 from datetime import datetime
 import getpass
 
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
-from gi.repository import Gtk, Adw, Gdk, Gio, GLib
+from gi.repository import Gtk, Adw, Gio, GLib
 
-# Import your custom modules
 from plaster.daynight import get_day_night_status
 from plaster.seasons import get_astronomical_season
 from plaster.config import CONFIG_PATH, ASSETS_DIR
-from plaster.resolver import get_wallpaper_directory, resolve_and_update_cache
+from plaster.resolver import get_wallpaper_directory, resolve_and_update_cache, is_rgb_lighting_enabled, turn_off_rgb_lighting, sync_rgb_colors
 from plaster.utils import log_event, check_for_updates_in_background, _read_cache
 from plaster.log_management import LogManager
 
@@ -28,31 +30,27 @@ LOG_DIR = os.path.expanduser("~/.local/state/plaster")
 LOG_FILE = os.path.join(LOG_DIR, "plaster.log")
 
 class WallpaperApp(Adw.Application):
-   
+    """The main status window, plus the rotation timer and tray/IPC plumbing behind it."""
+
     def on_startup_window_init(self):
-        # 1. Immediate local check on startup from existing cache
-        # (prevents UI flicker if status was already cached)
+        # Not called from anywhere currently — do_activate() below duplicates
+        # this same startup/update-check sequence inline instead.
+        #
+        # Seed the button from the cached result first so it doesn't flicker
+        # on and off once the network check further down comes back.
         cached_status = _read_cache()
         if cached_status.get("update_exceptions"):
-            pass # Handle if needed
+            pass  # nothing writes update_exceptions yet, this is a no-op
 
         self.update_notification_btn.set_visible(
             cached_status.get("update_available", False)
         )
 
-        # 2. Fire background check to query GitHub asynchronously
         def handle_update_result(update_available):
             self.update_notification_btn.set_visible(update_available)
 
         check_for_updates_in_background(on_complete_callback=handle_update_result)
 
-    def rotate_wallpaper_callback(self):
-        config = self.load_config()
-        current_mode = config.get("mode", "auto")
-        resolve_and_update_cache(mode=current_mode)
-        log_manager.evaluate_and_rotate()
-        return True
-    
     def is_wal_installed(self):
         return shutil.which("wal") is not None
         
@@ -65,6 +63,7 @@ class WallpaperApp(Adw.Application):
         self.win = None
         self.tray_process = None # Track the child tray process
         self.rotation_timer_id = None
+        self.log_manager = None
         
     def start_rotation_timer(self, minutes):
         # Remove existing timer if it exists
@@ -91,19 +90,20 @@ class WallpaperApp(Adw.Application):
         current_mode = config.get("mode", "auto")
         resolve_and_update_cache(mode=current_mode)
         log_event("Rotating wallpaper...")
+        if self.log_manager:
+            self.log_manager.evaluate_and_rotate()
         return True # Return True to keep the timer running
     
     def refresh_wallpaper_path(self):
         config = self.load_config()
         current_mode = config.get("mode", "auto")
-        # This calls the resolver logic based on your active mode
         path, modal_icon = get_wallpaper_directory(mode=current_mode)
         print(f"Current wallpaper directory: {path}")
         indicator = Gtk.Image.new_from_icon_name(modal_icon)
         return path
 
     def update_cache_status(self):
-        """Updates the status and wallpaper path in the cache file."""
+        """Refresh the derived status fields (season, day/night, active dir) in the cache."""
         data = {}
         if os.path.exists(CACHE_PATH):
             with open(CACHE_PATH, 'r') as f:
@@ -111,8 +111,9 @@ class WallpaperApp(Adw.Application):
                     data = json.load(f)
                 except json.JSONDecodeError:
                     pass
-        
-        # 1. Load configuration from the source of truth (config.json)
+
+        # config.json is the source of truth for mode; everything else below
+        # is derived on the fly and only ever lives in the cache
         config = {}
         if os.path.exists(CONFIG_PATH):
             with open(CONFIG_PATH, 'r') as f:
@@ -121,24 +122,16 @@ class WallpaperApp(Adw.Application):
                 except:
                     pass
         mode = config.get("mode", "auto")
-        #if os.path.exists(CONFIG_PATH):
-        #    with open(CONFIG_PATH, 'r') as f:
-        #        try:
-        #            config = json.load(f)
-        #            mode = config.get("mode", "auto")
-        #        except:
-        #            pass
-        
-        # 2. Update status info
+
         data["day_or_night"] = get_day_night_status()
         data["season"] = get_astronomical_season()
-        data["mode"] = mode  # Keep the mode in cache for UI reference
-        
-        # 3. Use the dynamic mode in the resolver
+        data["mode"] = mode
+        data["openrgb_profile"] = "On" if is_rgb_lighting_enabled() else "Off"
+
         active_path, modal_icon = get_wallpaper_directory(mode=mode)
         data["current_wallpaper_dir"] = active_path
-        data["modal"] = modal_icon  # Save the icon name to cache
-        
+        data["modal"] = modal_icon
+
         os.makedirs(os.path.dirname(CACHE_PATH), exist_ok=True)
         with open(CACHE_PATH, 'w') as f:
             json.dump(data, f, indent=4)
@@ -176,8 +169,16 @@ class WallpaperApp(Adw.Application):
             f.write(f"{timestamp},{user},Plaster started\n")
 
     def do_activate(self):
-        # Log the startup
+        """Entry point GTK calls on launch: build the window, start the tray
+        process, and kick off the rotation timer."""
         log_event("Plaster started")
+
+        # Initialize the Log Management system and trim any existing oversized
+        # backlog immediately, so a long gap between sessions doesn't leave a
+        # multi-day log sitting around uncapped.
+        self.log_manager = LogManager(log_path=LOG_FILE)
+        self.log_manager.evaluate_and_rotate()
+
         config = self.load_config()
         current_mode = config.get("mode", "auto")
         # Update cache status on startup
@@ -191,7 +192,7 @@ class WallpaperApp(Adw.Application):
         icon_path = os.path.join(ASSETS_DIR, 'plaster.png')
         self.win.set_icon_name(icon_path)
         
-        # Connect the new close handler
+        # hide rather than destroy on close, so the tray icon can bring it back
         self.win.connect("close-request", self.on_close_request)
         
         self.main_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=20)
@@ -214,17 +215,13 @@ class WallpaperApp(Adw.Application):
 
         check_for_updates_in_background(on_complete_callback=handle_update_result)
 
-        # Launch the satellite
-        #subprocess.Popen(["python3", "tray_satellite.py"])
-        
-        # Track the tray process for proper cleanup
-        venv_python = os.path.join(os.path.dirname(os.path.abspath(__file__)), "venv", "bin", "python")
+        # the tray icon runs as its own process so it survives the window
+        # being closed; we keep the handle around so we can terminate it on quit
         self.tray_process = subprocess.Popen([sys.executable, "-m", "plaster.tray_satellite"])
-    
-        # Start a simple thread to listen for the tray's signal
+
+        # the tray talks back to us over a local socket rather than D-Bus
         threading.Thread(target=self.listen_for_tray, daemon=True).start()
-        
-        # Start Rotation
+
         config = self.load_config()
         interval_min = config.get("change_interval_minutes", 5)
         
@@ -232,10 +229,7 @@ class WallpaperApp(Adw.Application):
         
         # Refresh every 300 seconds (5 minutes)
         GLib.timeout_add_seconds(interval_min * 60, self.update_cache_status)
-        
-        # Initialize the Log Management system
-        log_manager = LogManager(log_path=LOG_FILE)
-        
+
     def listen_for_tray(self):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1) # Allows quick restarts
@@ -248,23 +242,60 @@ class WallpaperApp(Adw.Application):
                     if data == b'SHOW_WINDOW':
                         GLib.idle_add(self.win.present)
                     elif data == b'ROTATE_NOW':
-                        # Load current mode from config to pass into the resolver
                         config = self.load_config()
                         current_mode = config.get("mode", "auto")
-                        
-                        # Re-run resolution calculations and push changes to cache
+
+                        # GLib.idle_add hands these back to the main thread —
+                        # this handler runs on the socket-listener thread, and
+                        # GTK objects aren't safe to touch off the main loop
                         GLib.idle_add(resolve_and_update_cache, current_mode)
                         GLib.idle_add(self.update_cache_status)
                         GLib.idle_add(self.refresh_ui)
+                    elif data == b'TOGGLE_RGB':
+                        GLib.idle_add(self.toggle_rgb_lighting)
                     elif data == b'QUIT_APP':
                         GLib.idle_add(self.cleanup_and_quit)
 
     def cleanup_and_quit(self):
-        # 1. Terminate the tray satellite process
+        # otherwise the tray process is orphaned and keeps running after we exit
         if self.tray_process:
             self.tray_process.terminate()
         self.quit()
-        
+
+    def toggle_rgb_lighting(self):
+        """Flip the RGB lighting toggle from the tray's "RGB Lighting" menu item.
+
+        Turning it off kills the lights immediately. Turning it back on
+        re-applies whatever palette the current wallpaper already generated
+        via pywal, rather than rotating to a new wallpaper — instant either
+        way, and it doesn't risk a slow ImageMagick retry loop if the next
+        random image happens to be a low-color one.
+        """
+        config = {}
+        if os.path.exists(CONFIG_PATH):
+            with open(CONFIG_PATH, 'r') as f:
+                try:
+                    config = json.load(f)
+                except:
+                    pass
+
+        enabled = not config.get("rgb_lighting_enabled", True)
+        config["rgb_lighting_enabled"] = enabled
+
+        os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+        with open(CONFIG_PATH, 'w') as f:
+            json.dump(config, f, indent=4)
+
+        if enabled:
+            log_event("RGB lighting re-enabled from tray; resyncing to the current wallpaper's palette.")
+            sync_rgb_colors()
+        else:
+            log_event("RGB lighting disabled from tray.")
+            turn_off_rgb_lighting()
+
+        self.update_cache_status()
+        self.refresh_ui()
+
     def build_ui_content(self):
         # Clear existing content
         while self.main_box.get_first_child():
@@ -276,7 +307,6 @@ class WallpaperApp(Adw.Application):
         except:
             data = {"error": "Cache file not found"}
 
-        # Define mode from the cache data so the conditional checks work safely
         mode = data.get("mode", "auto")
 
         # Left Column
@@ -360,13 +390,12 @@ class WallpaperApp(Adw.Application):
         bottom_btn_box.set_margin_start(10)
         bottom_btn_box.set_margin_end(10)
 
-        # 1. Update Notification Button (Left side of the bottom row)
+        # update-available button, sits at the left of the bottom row
         self.update_notification_btn = Gtk.Button(icon_name="system-software-update-symbolic")
         self.update_notification_btn.set_tooltip_text("A new update for Plaster is available")
         self.update_notification_btn.connect("clicked", self.on_update_clicked)
 
-        # Check initial cache state to decide visibility
-        cached_status = _read_cache() # Make sure _read_cache is accessible or imported from util
+        cached_status = _read_cache()
         self.update_notification_btn.set_visible(cached_status.get("update_available", False))
         self.update_notification_btn.add_css_class("suggested-action")
 
@@ -377,7 +406,7 @@ class WallpaperApp(Adw.Application):
         bottom_spacer.set_hexpand(True)
         bottom_btn_box.append(bottom_spacer)
 
-        # 2. Logs and Settings Buttons (Right side)
+        # logs and settings buttons, right side
         logs_button = Gtk.Button(icon_name="text-x-generic-symbolic")
         logs_button.set_tooltip_text("View Logs")
         logs_button.connect("clicked", self.on_show_logs_clicked)
@@ -398,16 +427,14 @@ class WallpaperApp(Adw.Application):
         self.build_ui_content()
         
     def on_close_request(self, window):
-        # Hide the window instead of destroying it
-        window.hide()
-        # Return True to prevent the window from being destroyed
-        return True
+        # hide instead of destroying it, so the tray can bring it back later
+        window.set_visible(False)
+        return True  # tells GTK not to destroy the window itself
 
     def restore_window(self):
         if self.win:
-            self.win.show()
             self.win.present()
-            
+
     def on_show_logs_clicked(self, button):
         if os.path.exists(LOG_FILE):
             try:
@@ -429,22 +456,23 @@ class WallpaperApp(Adw.Application):
                 log_event(f"Failed to open release URL: {e}")
 
 class SettingsWindow(Adw.PreferencesWindow):
+    """Modal settings dialog: mode/directories/interval, season and month
+    mappings, and the special-days list. Writes straight to config.json."""
+
     def __init__(self, transient_for):
         super().__init__(transient_for=transient_for, modal=True, default_width=500, default_height=400)
-        
-        # 1. Setup UI Pages
+
         self.page = Adw.PreferencesPage(title="Settings", icon_name="preferences-system-symbolic")
         self.add(self.page)
-        
-        # 2. Add Mapping Page first so entries exist
+
+        # these two build their own PreferencesPages and add them via self.add();
+        # they need to run before load_current_settings() populates the entries
         self.add_mapping_page()
-        self.add_special_days_page() # added mapping for special days.
-        
-        # 3. Setup Settings Page groups...
+        self.add_special_days_page()
+
         group_mode = Adw.PreferencesGroup(title="Mode Settings")
         self.page.add(group_mode)
-        
-        # Create the switch
+
         self.mode_switch = Adw.SwitchRow(title="Enable Auto-Mode")
         group_mode.add(self.mode_switch)
         
@@ -474,8 +502,7 @@ class SettingsWindow(Adw.PreferencesWindow):
         self.lon_entry = Adw.EntryRow(title="Longitude")
         group_loc.add(self.lat_entry)
         group_loc.add(self.lon_entry)
-        
-        # 4. Load Data
+
         self.load_current_settings()
         
         save_btn = Gtk.Button(label="Save Settings")
@@ -561,7 +588,7 @@ class SettingsWindow(Adw.PreferencesWindow):
     def save_settings(self, button):
         config_path = os.path.expanduser("~/.config/plaster/config.json")
         
-        # Determine the mode string based on the switch state
+        # translate the switch back into the mode string the rest of the app expects
         mode_val = "auto" if self.mode_switch.get_active() else "static"
         
         updated_mapping = {
@@ -569,7 +596,8 @@ class SettingsWindow(Adw.PreferencesWindow):
             "months": {month: entry.get_text() for month, entry in self.month_entries.items()}
         }
 
-        # 1. Save exclusively to the configuration file (Source of Truth)
+        # config.json is the only file we write here — resolve_and_update_cache()
+        # below takes care of syncing the derived fields into the cache
         data = {}
         if os.path.exists(config_path):
             with open(config_path, 'r') as f:
@@ -592,10 +620,10 @@ class SettingsWindow(Adw.PreferencesWindow):
         with open(config_path, 'w') as f:
             json.dump(data, f, indent=4)
             
-        # 2. Explicitly trigger the resolver to calculate and update the cache file properly
         resolve_and_update_cache(mode=mode_val)
-        
-        # 3. Refresh the main application UI immediately
+
+        # the transient parent is the main window; push our changes into its UI now
+        # rather than waiting for the file monitor to notice the cache changed
         if self.get_transient_for() and hasattr(self.get_transient_for(), 'refresh_ui'):
             self.get_transient_for().refresh_ui()
             
@@ -618,44 +646,7 @@ class SettingsWindow(Adw.PreferencesWindow):
             
         dialog.connect("response", on_response)
         dialog.show()
-        
-        def add_mapping_page(self):
-            page = Adw.PreferencesPage(title="Wallpaper Mapping", icon_name="folder-symbolic")
-            self.add(page)
-    
-            group = Adw.PreferencesGroup(title="Season Mappings")
-            page.add(group)
-    
-            # Create an entry for each season
-            self.season_entries = {
-                "Spring": Adw.EntryRow(title="Spring Directory Name"),
-                "Summer": Adw.EntryRow(title="Summer Directory Name"),
-                "Autumn": Adw.EntryRow(title="Autumn Directory Name"),
-                "Winter": Adw.EntryRow(title="Winter Directory Name")
-            }
-    
-            for entry in self.season_entries.values():
-                group.add(entry)
-                
-            # Create an entry for each month
-            self.month_entries = {
-                "January": Adw.EntryRow(title="January Directory Name"),
-                "February": Adw.EntryRow(title="February Directory Name"),
-                "March": Adw.EntryRow(title="March Directory Name"),
-                "April": Adw.EntryRow(title="April Directory Name"),
-                "May": Adw.EntryRow(title="May Directory Name"),
-                "June": Adw.EntryRow(title="June Directory Name"),
-                "July": Adw.EntryRow(title="July Directory Name"),
-                "August": Adw.EntryRow(title="August Directory Name"),
-                "September": Adw.EntryRow(title="September Directory Name"),
-                "October": Adw.EntryRow(title="October Directory Name"),
-                "November": Adw.EntryRow(title="November Directory Name"),
-                "December": Adw.EntryRow(title="December Directory Name")
-            }
-    
-            for entry in self.month_entries.values():
-                group.add(entry)
-                
+
     def add_special_days_page(self):
         page = Adw.PreferencesPage(title="Special Days", icon_name="x-office-calendar-symbolic")
         self.add(page)
@@ -692,8 +683,8 @@ class SettingsWindow(Adw.PreferencesWindow):
         self.populate_special_days_list()
 
     def populate_special_days_list(self):
-        # Clear existing rows if reloading
-        # (Optional: keep track of dynamically added rows to clear them cleanly)
+        # note: this only appends rows, it never clears self.group_list first,
+        # so calling it more than once per window will duplicate entries
         if os.path.exists(CONFIG_PATH):
             with open(CONFIG_PATH, 'r') as f:
                 try:
@@ -730,17 +721,14 @@ class SettingsWindow(Adw.PreferencesWindow):
         path = self.special_path_entry.get_text()
         
         if name and date_str and path:
-            # Import your backend helper function
             from plaster.special_days import add_special_day
             add_special_day(name, date_str, path, target="config")
-            
-            # Clear entries and refresh list view
+
             self.special_name_entry.set_text("")
             self.special_date_entry.set_text("")
             self.special_path_entry.set_text("")
-            
-            # Re-populate list group
-            # (Alternatively, you can append the new Adw.ActionRow directly here)
+
+            # append directly instead of re-reading config.json we just wrote to
             row = Adw.ActionRow(title=f"{name} ({date_str})", subtitle=path)
             self.group_list.add(row)
         
