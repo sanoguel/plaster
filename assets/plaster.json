@@ -1,6 +1,7 @@
 {
     "change_interval_minutes": 30,
     "mode": "auto",
+    "rgb_lighting_enabled": true,
     "current_wallpaper": "",
     "last_updated": "",
     "location": {

@@ -1,8 +1,6 @@
 # utils.py
 import json
-import shutil
 import threading
-from pathlib import Path
 import os
 import getpass
 from datetime import datetime
@@ -17,11 +15,11 @@ LOG_FILE = os.path.join(LOG_DIR, "plaster.log")
 UPDATE_CACHE_DIR = os.path.expanduser("~/.cache/plaster")
 UPDATE_CACHE_FILE = os.path.join(UPDATE_CACHE_DIR, "update_status.json")
 
-CURRENT_VERSION = "0.1.0-beta2"
+CURRENT_VERSION = "0.1.0-beta3"  # bump this alongside pyproject.toml on release
 GITHUB_REPO = "sanoguel/plaster"
 
 def log_event(message):
-    """Global logging utility[cite: 3]."""
+    """Append a timestamped line to plaster.log. Shared by every module."""
     os.makedirs(LOG_DIR, exist_ok=True)
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     user = getpass.getuser()
@@ -43,8 +41,11 @@ def _write_cache(data):
         json.dump(data, f, indent=2)
 
 def check_for_updates():
-    """Queries GitHub API for the latest release, compares versions,
-    writes status to cache, and logs the result."""
+    """Compare CURRENT_VERSION against the newest GitHub release tag.
+
+    Writes the result to the update cache either way, so the UI has
+    something to show even when this particular check fails.
+    """
     api_url = f"https://api.github.com/repos/{GITHUB_REPO}/releases"
 
     try:
@@ -70,10 +71,8 @@ def check_for_updates():
                 "latest_version": latest_tag,
                 "release_url": release_url
             }
-
             _write_cache(cache_data)
 
-            # Log the explicit check results
             if update_available:
                 log_event(f"Update available (v{latest_tag})")
             else:
@@ -82,16 +81,17 @@ def check_for_updates():
             return update_available
 
     except (urllib.error.URLError, json.JSONDecodeError, TimeoutError, ValueError):
+        # offline, rate-limited, or GitHub hiccuped — fall back to whatever
+        # we last knew instead of surfacing an error to the user
         log_event("Failed to check for updates (network or parsing error)")
         return _read_cache().get("update_available", False)
 
 def check_for_updates_in_background(on_complete_callback=None):
-    """Spawns a daemon thread to check for updates on startup
-    without blocking the GTK event loop[cite: 3]."""
+    """Run check_for_updates() on a worker thread and hand the result back
+    to the caller via GLib.idle_add, so GTK widgets stay safe to touch."""
     def worker():
         update_found = check_for_updates()
         if on_complete_callback:
-            # Safely pass result back to main GTK thread
             GLib.idle_add(on_complete_callback, update_found)
 
     thread = threading.Thread(target=worker, daemon=True)

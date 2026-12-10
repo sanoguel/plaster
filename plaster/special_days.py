@@ -5,10 +5,7 @@ from plaster.config import CONFIG_PATH, CACHE_PATH
 from plaster.utils import log_event
 
 def check_special_days():
-    """
-    Checks if today matches any user-defined special day in the config.
-    Returns the wallpaper path if matched, otherwise None.
-    """
+    """Return the configured wallpaper path if today matches a special day, else None."""
     if not os.path.exists(CONFIG_PATH):
         return None
 
@@ -35,13 +32,13 @@ def check_special_days():
     return None
 
 def add_special_day(name: str, date_str: str, wallpaper_path: str, target: str = "config"):
-    """
-    Safely adds a new special day to either the config or cache JSON file
-    using an atomic write pattern (temp file + rename).
+    """Append a special day entry to config.json (or the cache, if target="cache").
+
+    Writes to a temp file and renames it into place, so a crash mid-write
+    can't leave the JSON half-written and unreadable on the next load.
     """
     path = CONFIG_PATH if target == "config" else CACHE_PATH
-    
-    # 1. Load existing data or initialize a base structure
+
     data = {"special_days": []}
     if os.path.exists(path):
         try:
@@ -50,23 +47,19 @@ def add_special_day(name: str, date_str: str, wallpaper_path: str, target: str =
         except (json.JSONDecodeError, IOError) as e:
             log_event(f"Error reading {path} for update, resetting structure: {e}")
 
-    # 2. Build the new entry
     new_entry = {
         "name": name,
-        "date": date_str,  # Expected format: "MM-DD"
+        "date": date_str,  # expected as "MM-DD"
         "wallpaper_path": wallpaper_path,
         "created_at": datetime.now().isoformat()
     }
-
-    # 3. Append to the list
     data.setdefault("special_days", []).append(new_entry)
 
-    # 4. Atomic write via a temporary file to prevent corruption
     temp_path = f"{path}.tmp"
     try:
         with open(temp_path, 'w', encoding='utf-8') as f:
             json.dump(data, f, indent=4)
-        os.replace(temp_path, path)
+        os.replace(temp_path, path)  # atomic on POSIX filesystems, which is the whole point
         log_event(f"Successfully added special day '{name}' to {target}.")
     except Exception as e:
         log_event(f"Failed to write special day to {path}: {e}")
