@@ -96,7 +96,7 @@ def apply_wallpaper(file_path):
         subprocess.run(["wal", "-c"], check=True)
         subprocess.run(["wal", "-i", file_path], check=True)
         time.sleep(0.5)  # let wal finish writing colors.sh before we read it back in sync_rgb_colors
-        sync_rgb_colors()
+        sync_rgb_colors(file_path)
         log_event(f"Successfully set wallpaper to: {file_path}")
     except subprocess.CalledProcessError as e:
         log_event(f"Error setting wallpaper: {e}")
@@ -190,14 +190,125 @@ def is_rgb_lighting_enabled():
 RGB_PATTERN_LENGTH = 8
 # Longest LED chain to cover. Colors past a device's real LED count are ignored.
 RGB_MAX_LEDS = 240
+# Screen colors are gamma-encoded, but LED controllers treat each channel as
+# raw brightness, so dim channels come out far too bright and colors wash out
+# toward white. Each channel is raised to this power before sending.
+# 2.2 matches standard screen gamma; 1.0 turns the correction off.
+# Override with "rgb_gamma" in config.json.
+RGB_GAMMA = 2.2
+# Colors with saturation below this are treated as greys. On an RGB LED a grey
+# is just white, so greys are skipped whenever the palette has real colors.
+# 0 keeps every color. Override with "rgb_min_saturation" in config.json.
+RGB_MIN_SATURATION = 0.2
 
-def build_rgb_pattern(colors_sh, length=RGB_PATTERN_LENGTH):
-    """Pick `length` distinct accent colors from a pywal colors.sh file.
+def load_rgb_settings():
+    """Read the RGB tuning values from config.json, falling back to the defaults above."""
+    gamma, min_sat = RGB_GAMMA, RGB_MIN_SATURATION
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, 'r') as f:
+                config = json.load(f)
+            gamma = float(config.get("rgb_gamma", gamma))
+            min_sat = float(config.get("rgb_min_saturation", min_sat))
+        except (OSError, ValueError, TypeError):
+            pass
+    return max(gamma, 0.1), min(max(min_sat, 0.0), 1.0)
+
+def _saturation(hexval):
+    """HSV saturation of a 6-digit hex color, from 0 (grey) to 1 (fully saturated)."""
+    r, g, b = (int(hexval[i:i + 2], 16) for i in (0, 2, 4))
+    hi, lo = max(r, g, b), min(r, g, b)
+    return 0.0 if hi == 0 else (hi - lo) / hi
+
+def gamma_correct(hexval, gamma=RGB_GAMMA):
+    """Convert a screen (gamma-encoded) hex color to linear LED brightness."""
+    channels = (int(hexval[i:i + 2], 16) / 255 for i in (0, 2, 4))
+    return "".join(f"{round((c ** gamma) * 255):02x}" for c in channels)
+
+# Where the fan colors come from. "image" picks the most vivid colors straight
+# from the wallpaper, so small bright accents (red ornaments on a snowy scene)
+# win over large dull areas. "pywal" uses pywal's palette, which favors the
+# colors covering the most area. Override with "rgb_color_source" in config.json.
+RGB_COLOR_SOURCE = "image"
+
+def load_rgb_color_source():
+    """Read "rgb_color_source" from config.json: "image" (default) or "pywal"."""
+    source = RGB_COLOR_SOURCE
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, 'r') as f:
+                source = str(json.load(f).get("rgb_color_source", source)).lower()
+        except (OSError, ValueError):
+            pass
+    return source if source in ("image", "pywal") else RGB_COLOR_SOURCE
+
+def _current_wallpaper_from_cache():
+    """Path of the wallpaper Plaster last applied, or None."""
+    try:
+        with open(CACHE_PATH, 'r') as f:
+            path = json.load(f).get("current_wallpaper")
+        return path if path and os.path.isfile(path) else None
+    except (OSError, ValueError):
+        return None
+
+def extract_vivid_colors(image_path, count=RGB_PATTERN_LENGTH, min_saturation=RGB_MIN_SATURATION):
+    """Pick up to `count` vivid, distinct colors from an image for the LEDs.
+
+    The image is shrunk and reduced to 32 color clusters. Each cluster is
+    scored mostly on how saturated it is, with only a little weight on how
+    much of the picture it covers, so a small bright accent beats a large
+    dull background. Near-black clusters and specks under 0.2% of the image
+    are ignored, and colors too close to one already picked are skipped.
+    Returns hex strings (no gamma applied), or [] if nothing qualifies.
+    """
+    from PIL import Image  # Pillow is already a dependency (tray icon)
+
+    with Image.open(image_path) as img:
+        img = img.convert("RGB")
+        img.thumbnail((256, 256))
+        quantized = img.quantize(colors=32, method=Image.Quantize.MEDIANCUT)
+        palette = quantized.getpalette()
+        counts = quantized.getcolors() or []
+
+    total = sum(n for n, _ in counts) or 1
+    candidates = []
+    for n, idx in counts:
+        r, g, b = palette[idx * 3: idx * 3 + 3]
+        share = n / total
+        hi, lo = max(r, g, b), min(r, g, b)
+        sat = 0.0 if hi == 0 else (hi - lo) / hi
+        value = hi / 255
+        if share < 0.002 or value < 0.2 or sat < min_saturation:
+            continue
+        score = sat * (value ** 0.5) * (share ** 0.25)
+        candidates.append((score, (r, g, b)))
+
+    candidates.sort(reverse=True)
+    picked = []
+    for _, rgb in candidates:
+        if all(sum((a - c) ** 2 for a, c in zip(rgb, other)) ** 0.5 >= 60 for other in picked):
+            picked.append(rgb)
+        if len(picked) == count:
+            break
+
+    # LEDs can't show "dark": a dim color just looks muddy. Lift each color
+    # to full brightness, keeping its hue and saturation.
+    result = []
+    for r, g, b in picked:
+        scale = 255 / max(r, g, b)
+        result.append("".join(f"{min(255, round(c * scale)):02x}" for c in (r, g, b)))
+    return result
+
+def build_rgb_pattern(colors_sh, length=RGB_PATTERN_LENGTH,
+                      gamma=RGB_GAMMA, min_saturation=RGB_MIN_SATURATION):
+    """Pick `length` LED colors from a pywal colors.sh file.
 
     color0 is skipped: it's the wallpaper background, usually near-black,
     which looks like an unlit LED. Duplicates (pywal often repeats
-    color1-6 as color9-14) are dropped. If the palette has fewer distinct
-    colors than `length`, they are cycled to fill the pattern.
+    color1-6 as color9-14) are dropped. Greys are dropped too when the
+    palette has any real colors, since a grey LED is just white. If fewer
+    colors are left than `length`, they are cycled to fill the pattern.
+    Every color is then gamma-corrected for the LEDs.
     """
     found = {}
     for idx, hexval in re.findall(r'color(\d+)=["\']#?([0-9a-fA-F]{6})["\']', colors_sh):
@@ -208,13 +319,18 @@ def build_rgb_pattern(colors_sh, length=RGB_PATTERN_LENGTH):
         if found[idx] not in distinct:
             distinct.append(found[idx])
 
+    colorful = [c for c in distinct if _saturation(c) >= min_saturation]
+    if colorful:
+        distinct = colorful
+
     if not distinct and 0 in found:
         distinct = [found[0]]
     if not distinct:
         return []
 
     length = max(length, 8)
-    return [distinct[i % len(distinct)] for i in range(length)]
+    pattern = [distinct[i % len(distinct)] for i in range(length)]
+    return [gamma_correct(c, gamma) for c in pattern]
 
 def get_openrgb_version(openrgb_bin):
     """Return the OpenRGB version string (e.g. '1.0'), or None if it can't be read."""
@@ -251,7 +367,7 @@ def turn_off_rgb_lighting():
     else:
         log_event("RGB lighting turned off.")
 
-def sync_rgb_colors():
+def sync_rgb_colors(image_path=None):
     """Push an 8-color pattern from the pywal palette to OpenRGB.
 
     Skips quietly if OpenRGB isn't installed, or if the user has switched
@@ -282,12 +398,38 @@ def sync_rgb_colors():
         return
 
     # 2. Build the LED color pattern from the pywal palette
-    pattern = build_rgb_pattern(content, RGB_PATTERN_LENGTH)
+    gamma, min_saturation = load_rgb_settings()
+    source = load_rgb_color_source()
+    pattern = []
+
+    if source == "image":
+        image_path = image_path or _current_wallpaper_from_cache()
+        if image_path:
+            try:
+                colors = extract_vivid_colors(image_path, RGB_PATTERN_LENGTH, min_saturation)
+                if not colors:
+                    log_event("No vivid colors found in the wallpaper; using pywal palette.")
+            except Exception as e:
+                log_event(f"Could not read colors from {image_path}: {e}; using pywal palette.")
+                colors = []
+            if colors:
+                pattern = [gamma_correct(colors[i % len(colors)], gamma)
+                           for i in range(max(RGB_PATTERN_LENGTH, 8))]
+        else:
+            log_event("Current wallpaper unknown; using pywal palette for RGB.")
+        if pattern:
+            source = "image"
+        else:
+            source = "pywal"
+
+    if not pattern:
+        pattern = build_rgb_pattern(content, RGB_PATTERN_LENGTH, gamma, min_saturation)
     if not pattern:
         log_event("ERROR: Could not locate any palette colors in ~/.cache/wal/colors.sh")
         return
 
-    log_event(f"DEBUG: RGB pattern ({len(pattern)} colors): {','.join(pattern)}")
+    log_event(f"DEBUG: RGB pattern ({len(pattern)} colors from {source}, gamma {gamma}, "
+              f"min saturation {min_saturation}): {','.join(pattern)}")
 
     # OpenRGB assigns the list LED by LED and repeats the LAST color for any
     # LEDs left over, so repeat the whole pattern to cover the longest chain.
